@@ -316,6 +316,11 @@ private placed(r: Resolver, m: MemoryMap) -> Result[Linked, Buf[string]]
             None -> cursor[place.load]
         var run = start_run
         var load = start_load
+        // A placement stored where it runs lays a `bss` section's space in the image too, so what
+        // follows it is stored at the address it runs at; one stored elsewhere stores no `bss`.
+        val in_place = place.at match
+            Some(_) -> true
+            None -> place.load == place.run
         var members: Buf[Placed] = buf()
 
         for u in 0..<units.len()
@@ -331,7 +336,7 @@ private placed(r: Resolver, m: MemoryMap) -> Result[Linked, Buf[string]]
                 loads[u][s] = load
                 run += size
 
-                if secs[s].kind != Bss then load += size
+                if secs[s].kind != Bss || in_place then load += size
 
         groups.push(Group(place.section, p, start_run, start_load, run - start_run, load - start_load, members))
 
@@ -424,10 +429,11 @@ private placed(r: Resolver, m: MemoryMap) -> Result[Linked, Buf[string]]
                 Lo8 -> image[at] = u8.wrap(v)
                 Hi8 -> image[at] = u8.wrap(v >> 8)
                 Rel8 ->
-                    val d = v - int(p + 1)
+                    // The PC wraps past 0xFFFF, so the displacement is taken modulo 2^16.
+                    val d = ((v - int(p + 1) + 0x8000) & 0xFFFF) - 0x8000
 
                     if d < -128 || d > 127 then
-                        errors.push(s"REL8 out of range in ${units[u].name}, section '${o.sections[usize(rel.section)].name}', offset ${hex4(ulong(rel.offset))}: the target ${hex4(ulong(u16.wrap(v)))} is ${d} bytes from ${hex4(ulong(p + 1))}, and a branch reaches -128…127")
+                        errors.push(s"REL8 out of range in ${units[u].name}, section '${o.sections[usize(rel.section)].name}', offset ${hex4(ulong(rel.offset))}: the target ${hex4(ulong(u16.wrap(v)))} is ${d} bytes from ${hex4(ulong(u16.wrap(p + 1)))}, and a branch reaches -128…127")
                     else
                         image[at] = u8.wrap(d)
 

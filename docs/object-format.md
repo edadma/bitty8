@@ -68,7 +68,10 @@ S = symbol's final address, A = addend, P = final address of the patched byte.
 | 1 `ABS16` | S + A | 2 bytes, little-endian | `JMP nn`, `CALL nn`, `LD p, #nn`, `[nn]`, `.word sym` |
 | 2 `LO8` | (S + A) & 0xFF | 1 byte | `LD B, #lo(sym)` |
 | 3 `HI8` | (S + A) >> 8 | 1 byte | `LD A, #hi(sym)` |
-| 4 `REL8` | S + A − (P + 1) | 1 byte; must fit −128…127 | `JR`/`Jcc` to a label in another section or object |
+| 4 `REL8` | S + A − (P + 1) | 1 byte; must fit −128…127, modulo 2¹⁶ | `JR`/`Jcc` to a label in another section or object |
+
+The displacement is taken modulo 2¹⁶, because the PC wraps from 0xFFFF to 0x0000: a branch at
+0xFFFE to address 3 is +3.
 
 A branch to a label in the same section is resolved by the assembler and needs no relocation.
 A `REL8` that does not fit is a link error naming the branch's object, section and offset; the

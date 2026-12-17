@@ -519,3 +519,114 @@ lnk_a_weak_import_takes_an_object_definition_or_a_linker_symbol()
     val top = linked_with(map_of(ram_1200 + "symbol hook = 0xBEEF\n"), [object_file("a.b8o", hook_user)])
 
     assert_eq(bytes_at(top, 0x1200, 4), "EF BE EF BE")
+
+// -- a bss section in a placement advances it like any other section -----------------------------
+
+private val data_map = "region ram 0 0x1000\nplace .text ram\nplace .data ram\n"
+
+private bss_of(n: int) -> string = s"        .section .data, bss\n        .space ${n}\n"
+
+private data_of(bytes: string) -> string = s"        .section .data, data\n        .byte ${bytes}\n"
+
+@test
+lnk_a_bss_section_first_in_a_placement_moves_the_data_after_it()
+    val text = "        JMP  v\n"
+    val y = s"        .global v\n        .section .data, data\nv:      .byte 1, 2\n"
+    val l = linked_with(map_of(data_map), [object_file("t.b8o", text), object_file("x.b8o", bss_of(4)), object_file("y.b8o", y)])
+
+    // text 0..3, bss 3..7, data 7..9; `v` is where the bytes are.
+    assert_eq(bytes_at(l, 0, 3), "F0 07 00")
+    assert_eq(bytes_at(l, 3, 4), "00 00 00 00")
+    assert_eq(bytes_at(l, 7, 2), "01 02")
+    assert_eq(l.low, 0)
+    assert_eq(l.high, 9)
+
+@test
+lnk_a_bss_section_between_two_data_sections_leaves_a_gap()
+    val l = linked_with(map_of(data_map), [object_file("t.b8o", "        NOP\n"), object_file("a.b8o", data_of("10, 11")),
+        object_file("x.b8o", bss_of(3)), object_file("b.b8o", data_of("12"))])
+
+    assert_eq(bytes_at(l, 0, 7), "BF 0A 0B 00 00 00 0C")
+
+@test
+lnk_an_empty_bss_section_first_moves_nothing()
+    val l = linked_with(map_of(data_map), [object_file("t.b8o", "        NOP\n"), object_file("x.b8o", bss_of(0)), object_file("y.b8o", data_of("1, 2"))])
+
+    assert_eq(bytes_at(l, 0, 4), "BF 01 02 00")
+    assert_eq(l.high, 3)
+
+@test
+lnk_two_bss_sections_in_a_row_both_advance_the_placement()
+    val l = linked_with(map_of(data_map), [object_file("t.b8o", "        NOP\n"), object_file("x.b8o", bss_of(2)),
+        object_file("z.b8o", bss_of(3)), object_file("y.b8o", data_of("1, 2"))])
+
+    assert_eq(bytes_at(l, 1, 7), "00 00 00 00 00 01 02")
+    assert_eq(l.high, 8)
+
+@test
+lnk_a_bss_section_last_in_a_placement_stores_nothing()
+    val l = linked_with(map_of(data_map), [object_file("t.b8o", "        NOP\n"), object_file("y.b8o", data_of("1, 2")), object_file("x.b8o", bss_of(4))])
+
+    assert_eq(bytes_at(l, 0, 3), "BF 01 02")
+    assert_eq(l.high, 3)
+
+// -- REL8 and the PC's wrap past 0xFFFF ---------------------------------------------------------
+
+private val wrap_map = "region ram 0 0xFF00\nplace .text ram\nplace .top at 0xFFFE\nplace .far at 0xFF82\nplace .far2 at 0xFFF0\n"
+
+// A `JR target` in `.top` (0xFFFE, its byte at 0xFFFF) with `target` after `n` bytes of `.text`.
+private wrapped_forward(n: int) -> Linked
+    val text = spaced(n)
+    val top = "        .section .top, text\n        JR   target\n"
+
+    linked_with(map_of(wrap_map), [object_file("t.b8o", text), object_file("a.b8o", top)])
+end wrapped_forward
+
+@test
+lnk_rel8_forward_across_the_top_of_memory_wraps()
+    val l = wrapped_forward(3)
+
+    assert_eq(bytes_at(l, 0xFFFE, 2), "E0 03")
+
+@test
+lnk_rel8_reaches_exactly_127_forward_after_the_wrap()
+    assert_eq(bytes_at(wrapped_forward(127), 0xFFFE, 2), "E0 7F")
+
+@test
+lnk_rel8_out_of_range_forward_after_the_wrap_is_refused()
+    val text = spaced(128)
+    val top = "        .section .top, text\n        JR   target\n"
+
+    assert_link_refused_with(map_of(wrap_map), [object_file("t.b8o", text), object_file("a.b8o", top)],
+        "REL8 out of range in a.b8o, section '.top', offset 0x0001: the target 0x0080 is 128 bytes from 0x0000, and a branch reaches -128…127")
+
+// A `JR target` at 0 (its byte at 1) with `target` at `at` in a section placed there.
+private wrapped_back(place_name: string) -> Linked
+    val branch_text = "        JR   target\n"
+    val far = s"        .section ${place_name}, text\n        .global target\ntarget: RET\n"
+
+    linked_with(map_of(wrap_map), [object_file("a.b8o", branch_text), object_file("f.b8o", far)])
+end wrapped_back
+
+@test
+lnk_rel8_backward_across_zero_wraps()
+    // 0xFFF0 − 2 = −18.
+    assert_eq(bytes_at(wrapped_back(".far2"), 0, 2), "E0 EE")
+
+@test
+lnk_rel8_reaches_exactly_128_back_after_the_wrap()
+    // 0xFF82 − 2 = −128.
+    assert_eq(bytes_at(wrapped_back(".far"), 0, 2), "E0 80")
+
+@test
+lnk_rel8_out_of_range_back_after_the_wrap_is_refused()
+    val m = map_of("region ram 0 0xFF00\nplace .text ram\nplace .far at 0xFF81\n")
+
+    assert_link_refused_with(m, [object_file("a.b8o", "        JR   target\n"), object_file("f.b8o", "        .section .far, text\n        .global target\ntarget: RET\n")],
+        "REL8 out of range in a.b8o, section '.text', offset 0x0001: the target 0xFF81 is -129 bytes from 0x0002, and a branch reaches -128…127")
+
+@test
+lnk_rel8_without_a_wrap_is_unchanged()
+    val l = linked([object_file("a.b8o", branch), object_file("b.b8o", spaced(5))])
+
+    assert_eq(bytes_at(l, 0, 2), "E0 05")
